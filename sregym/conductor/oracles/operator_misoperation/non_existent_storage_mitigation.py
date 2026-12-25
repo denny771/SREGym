@@ -1,58 +1,99 @@
 import json
+import time
 
-import yaml
+from kubernetes.client.rest import ApiException
+from urllib3.exceptions import HTTPError
 
 from sregym.conductor.oracles.base import Oracle
 
 
 class NonExistentStorageClassMitigationOracle(Oracle):
+    # A pod that crash-looped before the repair can wait 300 s for its next start.
+    rollout_timeout_seconds = 420
+    poll_interval_seconds = 2
+    # A container that crash-loops is Ready between restarts, and the operator
+    # gives PD and TiKV no readiness probe, so one Ready sample proves little.
+    stability_seconds = 30
+    # Longer than the default grading budget, with room for API overhead.
+    evaluation_timeout_seconds = rollout_timeout_seconds + stability_seconds + 60
+
     def __init__(self, problem, deployment_name: str):
         super().__init__(problem)
         self.cr_name = "basic"
+        self.statefulsets = [f"{self.cr_name}-{component}" for component in ("pd", "tikv", "tidb")]
 
         self.deployment_name = deployment_name
         self.namespace = problem.namespace
         self.kubectl = problem.kubectl
 
-    def evaluatePods(self) -> dict:
-        print("== Evaluating pod readiness ==")
-        try:
-            output = self.kubectl.exec_command(f"kubectl get pods -n {self.namespace} -o yaml")
-            pods = yaml.safe_load(output)
-            pods_list = pods.get("items", [])
-            pod_statuses = {}
-            for pod in pods_list:
-                pod_name = pod["metadata"]["name"]
-                container_status = pod["status"].get("containerStatuses", [])
-                if container_status:
-                    state = container_status[0].get("state", {})
-                    if "waiting" in state:
-                        reason = state["waiting"].get("reason", "Unknown")
-                        pod_statuses[pod_name] = reason
-                    elif "running" in state:
-                        pod_statuses[pod_name] = "Running"
-                    else:
-                        pod_statuses[pod_name] = "Terminated"
-                else:
-                    pod_statuses[pod_name] = "No Status"
+    def _runtime_state(self) -> dict:
+        """Map each StatefulSet to its restart counts, or to None while it is not fully rolled out.
 
-            print("Pod Statuses:")
-            for pod, status in pod_statuses.items():
-                print(f" - {pod}: {status}")
-                if status != "Running":
-                    print(f"Pod {pod} is not running. Status: {status}")
-                    return {"success": False}
-            print("All pods are running.")
-            return {"success": True}
-        except Exception as e:
-            print(f"Error during evaluation: {str(e)}")
-            return {"success": False}
+        Keep pod identities: a replacement must not hide a reset restart count.
+        """
+        statefulsets = {
+            sts.metadata.name: sts
+            for sts in self.kubectl.apps_v1_api.list_namespaced_stateful_set(self.namespace).items
+        }
+        pods = self.kubectl.list_pods(self.namespace).items
+        state = {}
+        for name in self.statefulsets:
+            sts = statefulsets.get(name)
+            if sts is None or not self._rolled_out(sts):
+                state[name] = None
+                continue
+            state[name] = {
+                (pod.metadata.uid, status.name): status.restart_count or 0
+                for pod in pods
+                if pod.metadata.deletion_timestamp is None
+                and any(owner.uid == sts.metadata.uid for owner in pod.metadata.owner_references or [])
+                for status in pod.status.container_statuses or []
+            }
+        return state
+
+    @staticmethod
+    def _rolled_out(sts) -> bool:
+        desired = sts.spec.replicas if sts.spec.replicas is not None else 1
+        status = sts.status
+        return (
+            desired >= 1
+            and (status.observed_generation or 0) >= sts.metadata.generation
+            and (status.ready_replicas or 0) >= desired
+            and (status.updated_replicas or 0) >= desired
+            and status.current_revision == status.update_revision
+        )
+
+    def _wait_until_stable(self) -> list[str]:
+        """Wait for every StatefulSet to stay up, and return the ones that did not.
+
+        TiDB can restart once more while PD and TiKV come back, so a change
+        restarts the stability window instead of failing the mitigation.
+        """
+        stable_since = time.monotonic()
+        rollout_deadline = stable_since + self.rollout_timeout_seconds
+        previous = {}
+        while True:
+            try:
+                state = self._runtime_state()
+            except (ApiException, HTTPError):
+                # One failed poll says nothing about the pods, so try again until the deadline.
+                if time.monotonic() >= rollout_deadline:
+                    raise
+                state = dict.fromkeys(self.statefulsets)
+            now = time.monotonic()
+            unstable = [name for name, pods in state.items() if not pods or pods != previous.get(name)]
+            if unstable:
+                if now >= rollout_deadline:
+                    return unstable
+                stable_since = now
+            elif now - stable_since >= self.stability_seconds:
+                return []
+            previous = state
+            time.sleep(self.poll_interval_seconds)
 
     def evaluate(self) -> dict:
         ns = self.namespace
         name = self.cr_name
-        evaluatePods = self.evaluatePods()
-        print(f"Pod readiness: {evaluatePods}")
 
         cr = json.loads(self.kubectl.exec_command(f"kubectl get tidbcluster {name} -n tidb-cluster -o json"))
         pd_sc = (cr.get("spec", {}).get("pd", {}) or {}).get("storageClassName")
@@ -98,10 +139,7 @@ class NonExistentStorageClassMitigationOracle(Oracle):
         print(f"cr_has_bad: {cr_has_bad}, pvc_shows_bad: {pvc_shows_bad}, any_pending: {any_pending}")
 
         fault_applied = cr_has_bad or pvc_shows_bad
-        success = not fault_applied
-
-        return {
-            "success": success,
+        details = {
             "cr_values": {"pd.storageClassName": pd_sc, "tikv.storageClassName": tikv_sc},
             "pvc_pd": pvc_pd,
             "pvc_tikv": pvc_tikv,
@@ -109,3 +147,12 @@ class NonExistentStorageClassMitigationOracle(Oracle):
             "events_tail": events_tail[-2000:],
             "fault_applied": fault_applied,
         }
+        if fault_applied:
+            return {**details, **self.fail("fault_still_present")}
+
+        unstable = self._wait_until_stable()
+        if unstable:
+            print(f"❌ StatefulSets did not roll out and stay Ready: {', '.join(unstable)}")
+            return {**details, **self.fail("statefulset_unready", statefulsets=unstable)}
+        print("✅ PD, TiKV and TiDB stayed Ready without restarting")
+        return {"success": True, **details}
